@@ -8,6 +8,7 @@ unexpected path traversal or oversized input files.
 from __future__ import annotations
 
 import os
+import stat
 from dataclasses import dataclass
 from typing import Iterable, Optional
 
@@ -36,7 +37,14 @@ DEFAULT_WORDLIST = os.path.join(WORDLIST_DIRNAME, "rockyou.txt")
 
 
 def _normalize_base_dir(base_dir: Optional[str]) -> str:
-    return os.path.abspath(base_dir or os.getcwd())
+    return os.path.realpath(os.path.abspath(base_dir or os.getcwd()))
+
+
+def _is_within_directory(path: str, directory: str) -> bool:
+    try:
+        return os.path.commonpath([path, directory]) == directory
+    except ValueError:
+        return False
 
 
 def resolve_safe_path(
@@ -48,21 +56,23 @@ def resolve_safe_path(
     allowed_extensions: Optional[Iterable[str]] = None,
     max_size_mb: Optional[int] = DEFAULT_MAX_FILE_MB,
 ) -> PathResolution:
-    if not path:
+    if not isinstance(path, str) or not path.strip():
         raise InvalidPathError("Path is required")
+    if "\x00" in path:
+        raise InvalidPathError("Path must not contain null bytes")
+    if max_size_mb is not None and max_size_mb < 0:
+        raise InvalidConfigError("max_size_mb must be >= 0")
 
     base_dir_abs = _normalize_base_dir(base_dir)
     raw_path = os.path.expanduser(path)
     if not os.path.isabs(raw_path):
         raw_path = os.path.join(base_dir_abs, raw_path)
-    resolved = os.path.abspath(raw_path)
+    resolved = os.path.realpath(os.path.abspath(raw_path))
 
-    if not allow_outside:
-        common = os.path.commonpath([resolved, base_dir_abs])
-        if common != base_dir_abs:
-            raise InvalidPathError(
-                f"Path must be within '{base_dir_abs}'. Provide --allow-external to override."
-            )
+    if not allow_outside and not _is_within_directory(resolved, base_dir_abs):
+        raise InvalidPathError(
+            f"Path must be within '{base_dir_abs}'. Provide --allow-external to override."
+        )
 
     if allowed_extensions:
         normalized = [ext.lower() for ext in allowed_extensions]
@@ -71,15 +81,19 @@ def resolve_safe_path(
                 f"Path must end with one of: {', '.join(normalized)}"
             )
 
-    if must_exist and not os.path.exists(resolved):
-        raise InvalidPathError(f"File not found: {resolved}")
-
-    if must_exist and max_size_mb is not None:
-        size_mb = os.path.getsize(resolved) / (1024 * 1024)
-        if size_mb > max_size_mb:
-            raise InvalidPathError(
-                f"File too large ({size_mb:.1f} MB). Max allowed: {max_size_mb} MB."
-            )
+    if must_exist:
+        try:
+            st = os.stat(resolved)
+        except OSError as exc:
+            raise InvalidPathError(f"File not found: {resolved}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise InvalidPathError(f"Path is not a regular file: {resolved}")
+        if max_size_mb is not None:
+            size_mb = st.st_size / (1024 * 1024)
+            if size_mb > max_size_mb:
+                raise InvalidPathError(
+                    f"File too large ({size_mb:.1f} MB). Max allowed: {max_size_mb} MB."
+                )
 
     return PathResolution(path=resolved, base_dir=base_dir_abs)
 
@@ -92,21 +106,19 @@ def resolve_wordlist_path(
     max_size_mb: Optional[int] = DEFAULT_MAX_FILE_MB,
 ) -> PathResolution:
     base_dir_abs = _normalize_base_dir(base_dir)
-    wordlist_root = os.path.abspath(os.path.join(base_dir_abs, WORDLIST_DIRNAME))
+    wordlist_root = os.path.realpath(os.path.join(base_dir_abs, WORDLIST_DIRNAME))
     resolution = resolve_safe_path(
-        path or DEFAULT_WORDLIST,
+        DEFAULT_WORDLIST if path is None or path == "" else path,
         base_dir=base_dir_abs,
         allow_outside=allow_outside,
         allowed_extensions=(".txt", ".lst"),
         max_size_mb=max_size_mb,
     )
 
-    if not allow_outside:
-        common = os.path.commonpath([resolution.path, wordlist_root])
-        if common != wordlist_root:
-            raise InvalidPathError(
-                f"Wordlist must be inside '{wordlist_root}'. Provide --allow-external-wordlist to override."
-            )
+    if not allow_outside and not _is_within_directory(resolution.path, wordlist_root):
+        raise InvalidPathError(
+            f"Wordlist must be inside '{wordlist_root}'. Provide --allow-external-wordlist to override."
+        )
 
     return resolution
 

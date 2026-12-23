@@ -1,6 +1,8 @@
 import hashlib
+import logging
 
 import bcrypt
+import pytest
 from argon2 import PasswordHasher
 
 from cracker.core import (
@@ -9,6 +11,7 @@ from cracker.core import (
     MaskAttackConfig,
     RuleAttackConfig,
     detect_hash_algo,
+    hash_for_testing,
     hash_password,
     run_bruteforce_attack,
     run_dictionary_attack,
@@ -162,4 +165,189 @@ def test_run_bruteforce_attack_respects_charset_and_max_length():
 
     result = run_bruteforce_attack(cfg)
     assert result is None
+
+
+def test_detect_hash_algo_uses_fullmatch_and_strips():
+    md5_hash = hashlib.md5(b"hello").hexdigest()
+    assert detect_hash_algo(f"  {md5_hash}\n") == "md5"
+    assert detect_hash_algo(f"{md5_hash}\nextra") is None
+    assert detect_hash_algo("") is None
+    assert detect_hash_algo(None) is None  # type: ignore[arg-type]
+
+
+def test_hash_for_testing_supports_sha3_and_rejects_unknown():
+    assert hash_for_testing("hello", "sha3_256") == hashlib.sha3_256(b"hello").hexdigest()
+    assert hash_for_testing("hello", "sha3_512") == hashlib.sha3_512(b"hello").hexdigest()
+    with pytest.raises(ValueError):
+        hash_for_testing("hello", "__init__")
+
+
+def test_hash_password_edge_cases_and_no_traceback_spam(caplog):
+    caplog.set_level(logging.ERROR)
+
+    sha3_hash = hashlib.sha3_256(b"secret").hexdigest()
+    assert hash_password("secret", "sha3_256", f"  {sha3_hash.upper()}  ")
+    assert not hash_password("secret", "sha3_256", "not-ascii-\u00e9")
+    assert not hash_password("secret", "unsupported", sha3_hash)
+
+    bcrypt_hash = bcrypt.hashpw(b"secret", bcrypt.gensalt()).decode()
+    assert not hash_password("a" * 73, "bcrypt", bcrypt_hash)
+    assert not hash_password("secret", "bcrypt", "not-a-valid-bcrypt-hash")
+
+    assert not hash_password("secret", "argon2", "not-a-valid-argon2-hash")
+    assert caplog.records == []
+
+
+def test_dictionary_attack_lazy_generator_and_validation():
+    consumed = 0
+
+    def infinite_candidates():
+        nonlocal consumed
+        while True:
+            consumed += 1
+            yield f"cand{consumed}"
+
+    target = hashlib.md5(b"cand2").hexdigest()
+    cfg = DictionaryAttackConfig(
+        hash_to_crack=target,
+        algo="md5",
+        candidates=infinite_candidates(),
+        max_candidates=3,
+        use_multiprocessing=False,
+    )
+    assert run_dictionary_attack(cfg) == "cand2"
+    assert consumed == 3
+
+    none_target = hashlib.md5(b"None").hexdigest()
+    assert (
+        run_dictionary_attack(
+            DictionaryAttackConfig(
+                hash_to_crack=none_target,
+                algo="md5",
+                candidates=[None, "other"],  # type: ignore[list-item]
+                use_multiprocessing=False,
+            )
+        )
+        is None
+    )
+
+    assert (
+        run_dictionary_attack(
+            DictionaryAttackConfig(
+                hash_to_crack=target,
+                algo="md5",
+                candidates=infinite_candidates(),
+                max_candidates=0,
+                use_multiprocessing=False,
+            )
+        )
+        is None
+    )
+
+    with pytest.raises(ValueError):
+        run_dictionary_attack(
+            DictionaryAttackConfig(
+                hash_to_crack=target,
+                algo="md5",
+                candidates=["a"],
+                max_candidates=-1,
+                use_multiprocessing=False,
+            )
+        )
+
+
+def test_rule_mask_and_bruteforce_validation():
+    target = hashlib.md5(b"a").hexdigest()
+
+    assert (
+        run_rule_attack(
+            RuleAttackConfig(
+                hash_to_crack=target,
+                algo="md5",
+                base_words=["a"],
+                max_candidates=0,
+                use_multiprocessing=False,
+            )
+        )
+        is None
+    )
+    assert (
+        run_mask_attack(
+            MaskAttackConfig(
+                hash_to_crack=target,
+                algo="md5",
+                masks=["?l"],
+                max_candidates=0,
+                use_multiprocessing=False,
+            )
+        )
+        is None
+    )
+
+    with pytest.raises(ValueError):
+        run_rule_attack(
+            RuleAttackConfig(
+                hash_to_crack=target,
+                algo="md5",
+                base_words=["a"],
+                max_candidates=-1,
+                use_multiprocessing=False,
+            )
+        )
+    with pytest.raises(ValueError):
+        run_mask_attack(
+            MaskAttackConfig(
+                hash_to_crack=target,
+                algo="md5",
+                masks=["?l"],
+                max_candidates=-1,
+                use_multiprocessing=False,
+            )
+        )
+    with pytest.raises(ValueError):
+        run_bruteforce_attack(
+            BruteForceConfig(
+                hash_to_crack=target,
+                algo="md5",
+                max_length=0,
+                charset="a",
+                use_multiprocessing=False,
+            )
+        )
+    with pytest.raises(ValueError):
+        run_bruteforce_attack(
+            BruteForceConfig(
+                hash_to_crack=target,
+                algo="md5",
+                max_length=1,
+                charset="",
+                use_multiprocessing=False,
+            )
+        )
+    with pytest.raises(ValueError):
+        run_bruteforce_attack(
+            BruteForceConfig(
+                hash_to_crack=target,
+                algo="md5",
+                max_length=1,
+                charset="a",
+                chunk_size=0,
+                use_multiprocessing=False,
+            )
+        )
+
+
+def test_bruteforce_deduplicates_charset_and_mp_finds_password():
+    password = "ba"
+    target = hashlib.sha1(password.encode()).hexdigest()
+    cfg = BruteForceConfig(
+        hash_to_crack=target,
+        algo="sha1",
+        max_length=2,
+        charset="aabb",
+        use_multiprocessing=True,
+        chunk_size=2,
+    )
+    assert run_bruteforce_attack(cfg) == password
+
 
