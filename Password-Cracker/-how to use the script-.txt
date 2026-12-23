@@ -1,4 +1,4 @@
->run cmd as admin
+>run cmd (no admin required)
 
 >enter: [cd "-Path of main-"]
 

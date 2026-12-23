@@ -11,10 +11,11 @@ import logging
 from typing import Any, Dict, List, Optional, Sequence
 
 from flask import Flask, jsonify, request
+from werkzeug.exceptions import HTTPException
 
 from .app import CrackJobConfig, load_hashes_from_file, run_crack_job
-from .core import DEFAULT_MASKS, DEFAULT_RULESET
-from .security import CrackerError
+from .core import DEFAULT_MASKS, DEFAULT_RULESET, SUPPORTED_ALGOS
+from .security import CrackerError, InvalidConfigError
 
 
 app = Flask(__name__)
@@ -22,11 +23,81 @@ app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024
 
 
 @app.before_request
-def _local_only() -> Optional[tuple[dict, int]]:
+def _local_only() -> Optional[tuple[Any, int]]:
     remote = request.remote_addr
-    if remote not in (None, "127.0.0.1", "::1"):
+    if remote not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
         return jsonify({"error": "Local requests only"}), 403
     return None
+
+
+@app.errorhandler(HTTPException)
+def _handle_http_exception(exc: HTTPException) -> tuple[Any, int]:
+    return jsonify({"error": exc.description or exc.name}), exc.code or 500
+
+
+@app.errorhandler(Exception)
+def _handle_unexpected_exception(_exc: Exception) -> tuple[Any, int]:
+    logging.exception("Unhandled API error")
+    return jsonify({"error": "Internal error"}), 500
+
+
+def _parse_bool_field(payload: Dict[str, Any], key: str, default: bool) -> bool:
+    if key not in payload or payload[key] is None:
+        return default
+    value = payload[key]
+    if not isinstance(value, bool):
+        raise InvalidConfigError(f"'{key}' must be a boolean")
+    return value
+
+
+def _parse_int_field(
+    payload: Dict[str, Any],
+    key: str,
+    default: Optional[int],
+    *,
+    min_value: Optional[int] = None,
+) -> Optional[int]:
+    if key not in payload or payload[key] is None:
+        return default
+    value = payload[key]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise InvalidConfigError(f"'{key}' must be an integer")
+    if min_value is not None and value < min_value:
+        raise InvalidConfigError(f"'{key}' must be >= {min_value}")
+    return value
+
+
+def _parse_str_list_field(
+    payload: Dict[str, Any], key: str
+) -> Optional[List[str]]:
+    if key not in payload or payload[key] is None:
+        return None
+    raw = payload[key]
+    if isinstance(raw, str):
+        return [item.strip() for item in raw.split(",") if item.strip()]
+    if isinstance(raw, list):
+        items: List[str] = []
+        for entry in raw:
+            if not isinstance(entry, str):
+                raise InvalidConfigError(f"All entries in '{key}' must be strings")
+            stripped = entry.strip()
+            if stripped:
+                items.append(stripped)
+        return items
+    raise InvalidConfigError(f"'{key}' must be a string or list of strings")
+
+
+def _parse_algo(raw: Any) -> Optional[str]:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise InvalidConfigError("'algo' must be a string")
+    algo = raw.strip().lower()
+    if algo not in SUPPORTED_ALGOS:
+        raise InvalidConfigError(
+            f"Unknown algo '{raw}'. Supported: {', '.join(SUPPORTED_ALGOS)}"
+        )
+    return algo
 
 
 def _parse_hash_inputs(
@@ -37,14 +108,28 @@ def _parse_hash_inputs(
     """
     hashes: List[str] = []
 
-    if "hashes" in payload and isinstance(payload["hashes"], list):
-        hashes = [str(h).strip() for h in payload["hashes"] if str(h).strip()]
-    elif "hash" in payload:
-        h = str(payload["hash"]).strip()
+    if "hashes" in payload and payload["hashes"] is not None:
+        raw_hashes = payload["hashes"]
+        if not isinstance(raw_hashes, list):
+            raise InvalidConfigError("'hashes' must be a list of strings")
+        for entry in raw_hashes:
+            if not isinstance(entry, str):
+                raise InvalidConfigError("All entries in 'hashes' must be strings")
+            stripped = entry.strip()
+            if stripped:
+                hashes.append(stripped)
+    elif "hash" in payload and payload["hash"] is not None:
+        raw_hash = payload["hash"]
+        if not isinstance(raw_hash, str):
+            raise InvalidConfigError("'hash' must be a string")
+        h = raw_hash.strip()
         if h:
             hashes = [h]
-    elif "hash_file" in payload:
-        path = str(payload["hash_file"]).strip()
+    elif "hash_file" in payload and payload["hash_file"] is not None:
+        raw_path = payload["hash_file"]
+        if not isinstance(raw_path, str):
+            raise InvalidConfigError("'hash_file' must be a string")
+        path = raw_path.strip()
         if path:
             hashes = load_hashes_from_file(
                 path, allow_external=allow_external_hash_file
@@ -54,20 +139,12 @@ def _parse_hash_inputs(
 
 
 def _parse_attack_order(raw: Any) -> Optional[Sequence[str]]:
-    if isinstance(raw, list):
-        return raw
-    if isinstance(raw, str):
-        return [item.strip() for item in raw.split(",") if item.strip()]
-    return None
+    return _parse_str_list_field({"attack_order": raw}, "attack_order")
 
 
 def _parse_ruleset(raw: Any) -> Sequence[str]:
-    if isinstance(raw, list):
-        return raw
-    if isinstance(raw, str):
-        parsed = [item.strip() for item in raw.split(",") if item.strip()]
-        return parsed or DEFAULT_RULESET
-    return DEFAULT_RULESET
+    parsed = _parse_str_list_field({"ruleset": raw}, "ruleset")
+    return parsed or DEFAULT_RULESET
 
 
 @app.route("/crack", methods=["POST"])
@@ -86,66 +163,77 @@ def crack() -> Any:
     - Hash file:
         {"hash_file": "hashes.txt", "wordlist": "wordlist/rockyou.txt"}
     """
-    payload = request.get_json(silent=True) or {}
-
-    allow_external_hash_file = bool(payload.get("allow_external_hash_file", False))
-    allow_external_wordlist = bool(payload.get("allow_external_wordlist", False))
+    raw_payload = request.get_json(silent=True)
+    if raw_payload is None:
+        payload: Dict[str, Any] = {}
+    elif not isinstance(raw_payload, dict):
+        return jsonify({"error": "JSON body must be an object"}), 400
+    else:
+        payload = raw_payload
 
     try:
+        allow_external_hash_file = _parse_bool_field(
+            payload, "allow_external_hash_file", False
+        )
+        allow_external_wordlist = _parse_bool_field(
+            payload, "allow_external_wordlist", False
+        )
         hashes = _parse_hash_inputs(payload, allow_external_hash_file)
+        if not hashes:
+            return jsonify({"error": "No hashes provided"}), 400
+
+        raw_wordlist = payload.get("wordlist")
+        if raw_wordlist is None:
+            wordlist = "wordlist/rockyou.txt"
+        elif isinstance(raw_wordlist, str):
+            wordlist = raw_wordlist
+        else:
+            raise InvalidConfigError("'wordlist' must be a string")
+
+        maxlen = _parse_int_field(payload, "maxlen", 5, min_value=1)
+        assert maxlen is not None
+        use_mp = _parse_bool_field(payload, "use_multiprocessing", True)
+        max_lines = _parse_int_field(
+            payload, "max_wordlist_lines", None, min_value=0
+        )
+        attack_order = _parse_attack_order(payload.get("attack_order"))
+        ruleset = _parse_ruleset(payload.get("ruleset"))
+
+        raw_masks = payload.get("mask_patterns")
+        if raw_masks is None:
+            mask_patterns = None
+        elif isinstance(raw_masks, str):
+            mask_patterns = [raw_masks] if raw_masks else []
+        elif isinstance(raw_masks, list) and all(
+            isinstance(item, str) for item in raw_masks
+        ):
+            mask_patterns = [item for item in raw_masks if item]
+        else:
+            raise InvalidConfigError(
+                "'mask_patterns' must be a string or list of strings"
+            )
+
+        enable_mask = _parse_bool_field(payload, "enable_mask", False) or bool(
+            mask_patterns
+        )
+        enable_rules = _parse_bool_field(payload, "enable_rules", True)
+
+        if enable_mask and not mask_patterns:
+            mask_patterns = list(DEFAULT_MASKS)
+
+        max_mask_candidates = _parse_int_field(
+            payload, "max_mask_candidates", None, min_value=1
+        )
+        max_rule_candidates = _parse_int_field(
+            payload, "max_rule_candidates", None, min_value=1
+        )
+        max_rule_variants = _parse_int_field(
+            payload, "max_rule_variants_per_word", 48, min_value=1
+        )
+        assert max_rule_variants is not None
+        algo_override = _parse_algo(payload.get("algo"))
     except CrackerError as exc:
         return jsonify({"error": str(exc)}), 400
-
-    if not hashes:
-        return jsonify({"error": "No hashes provided"}), 400
-
-    wordlist = payload.get("wordlist", "wordlist/rockyou.txt")
-    try:
-        maxlen = int(payload.get("maxlen", 5))
-    except (TypeError, ValueError):
-        maxlen = 5
-
-    use_mp = bool(payload.get("use_multiprocessing", True))
-    max_lines = payload.get("max_wordlist_lines")
-    try:
-        if max_lines is not None:
-            max_lines = int(max_lines)
-    except (TypeError, ValueError):
-        max_lines = None
-
-    attack_order = _parse_attack_order(payload.get("attack_order"))
-    ruleset = _parse_ruleset(payload.get("ruleset"))
-
-    mask_patterns = payload.get("mask_patterns")
-    if isinstance(mask_patterns, str):
-        mask_patterns = [mask_patterns]
-
-    enable_mask = bool(payload.get("enable_mask", False) or mask_patterns)
-    enable_rules = bool(payload.get("enable_rules", True))
-
-    if enable_mask and not mask_patterns:
-        mask_patterns = list(DEFAULT_MASKS)
-
-    max_mask_candidates = payload.get("max_mask_candidates")
-    max_rule_candidates = payload.get("max_rule_candidates")
-    max_rule_variants = payload.get("max_rule_variants_per_word", 48)
-
-    try:
-        if max_mask_candidates is not None:
-            max_mask_candidates = int(max_mask_candidates)
-    except (TypeError, ValueError):
-        max_mask_candidates = None
-
-    try:
-        if max_rule_candidates is not None:
-            max_rule_candidates = int(max_rule_candidates)
-    except (TypeError, ValueError):
-        max_rule_candidates = None
-
-    try:
-        max_rule_variants = int(max_rule_variants)
-    except (TypeError, ValueError):
-        max_rule_variants = 48
 
     cfg = CrackJobConfig(
         hashes=hashes,
@@ -161,7 +249,7 @@ def crack() -> Any:
         ruleset=ruleset,
         max_rule_candidates=max_rule_candidates,
         max_rule_variants_per_word=max_rule_variants,
-        algo_override=payload.get("algo"),
+        algo_override=algo_override,
         allow_external_wordlist=allow_external_wordlist,
         allow_external_hash_file=allow_external_hash_file,
     )

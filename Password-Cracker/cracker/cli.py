@@ -38,26 +38,50 @@ console = Console()
 RESUME_FILENAME = "cracker_resume.json"
 
 
-def _setup_output_dir(custom: Optional[str] = None) -> str:
+def _make_unique_output_dir(prefix: str) -> str:
+    candidate = prefix
+    counter = 1
+    while True:
+        try:
+            os.makedirs(candidate, exist_ok=False)
+            return candidate
+        except FileExistsError:
+            candidate = f"{prefix}_{counter}"
+            counter += 1
+
+
+def _setup_output_dir(custom: Optional[str] = None) -> tuple[str, logging.Handler, int]:
     if custom:
         output_dir = custom
+        os.makedirs(output_dir, exist_ok=True)
     else:
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        output_dir = f"results_{timestamp}"
+        output_dir = _make_unique_output_dir(f"results_{timestamp}")
 
-    os.makedirs(output_dir, exist_ok=True)
-
-    logging.basicConfig(
-        filename=os.path.join(output_dir, "debug.log"),
-        level=logging.DEBUG,
-        format="[%(asctime)s] %(levelname)s: %(message)s",
+    log_path = os.path.join(output_dir, "debug.log")
+    handler = logging.FileHandler(log_path, encoding="utf-8")
+    handler.setLevel(logging.DEBUG)
+    handler.setFormatter(
+        logging.Formatter("[%(asctime)s] %(levelname)s: %(message)s")
     )
+    root_logger = logging.getLogger()
+    previous_level = root_logger.level
+    if previous_level == logging.NOTSET or previous_level > logging.DEBUG:
+        root_logger.setLevel(logging.DEBUG)
+    root_logger.addHandler(handler)
 
     console.print(
         f"[bold green]Log:[/] Writing debug logs to [italic]{output_dir}/debug.log"
     )
 
-    return output_dir
+    return output_dir, handler, previous_level
+
+
+def _cleanup_logging(handler: logging.Handler, previous_level: int) -> None:
+    root_logger = logging.getLogger()
+    root_logger.removeHandler(handler)
+    root_logger.setLevel(previous_level)
+    handler.close()
 
 
 def _resume_path(output_dir: str) -> str:
@@ -69,7 +93,10 @@ def _load_resume(output_dir: str) -> Optional[dict]:
     if os.path.exists(path):
         try:
             with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+            logging.warning("Ignoring invalid resume file (expected JSON object)")
         except Exception:
             logging.exception("Failed to load resume file")
     return None
@@ -152,10 +179,14 @@ def _interactive_choose_wordlist() -> str:
 def _interactive_max_length() -> int:
     raw = input("Max brute-force length (default 5): ").strip() or "5"
     try:
-        return int(raw)
+        value = int(raw)
     except ValueError:
         console.print("[yellow]⚠️ Invalid number, using 5.[/]")
         return 5
+    if value < 1:
+        console.print("[yellow]⚠️ Max length must be >= 1, using 5.[/]")
+        return 5
+    return value
 
 
 def _parse_attack_order(raw: Optional[str]) -> Optional[List[str]]:
@@ -302,133 +333,179 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.hash and args.hash_file:
         console.print("[red]❌ Please provide either --hash or --hash-file (not both).[/]")
         return 1
+    if args.max_lines is not None and args.max_lines < 0:
+        console.print("[red]❌ --max-lines must be >= 0.[/]")
+        return 1
+    if args.maxlen is not None and args.maxlen < 1:
+        console.print("[red]❌ --maxlen must be >= 1.[/]")
+        return 1
+    if args.max_mask_candidates is not None and args.max_mask_candidates < 1:
+        console.print("[red]❌ --max-mask-candidates must be >= 1.[/]")
+        return 1
+    if args.max_rule_candidates is not None and args.max_rule_candidates < 1:
+        console.print("[red]❌ --max-rule-candidates must be >= 1.[/]")
+        return 1
+    if args.max_rule_variants is not None and args.max_rule_variants < 1:
+        console.print("[red]❌ --max-rule-variants must be >= 1.[/]")
+        return 1
 
     # Special case: folder watcher mode delegates to `cracker.tools`.
     if args.watch:
         from .tools import watch_folder
 
         console.print("[bold blue]=== Folder Watch Mode ===[/]")
-        watch_folder(
+        watch_kwargs = dict(
             folder=args.watch_folder,
             wordlist=args.wordlist or "wordlist/rockyou.txt",
-            max_bruteforce_length=args.maxlen or 5,
+            max_bruteforce_length=args.maxlen if args.maxlen is not None else 5,
             use_multiprocessing=not args.no_mp,
             max_wordlist_lines=args.max_lines,
             enable_rules=enable_rules,
             enable_mask=enable_mask,
-            mask_patterns=mask_patterns or list(DEFAULT_MASKS) if enable_mask else None,
+            mask_patterns=(
+                (mask_patterns or list(DEFAULT_MASKS)) if enable_mask else None
+            ),
             max_mask_candidates=args.max_mask_candidates,
             ruleset=ruleset,
             max_rule_candidates=args.max_rule_candidates,
             max_rule_variants_per_word=args.max_rule_variants,
             attack_order=attack_order,
+            algo_override=args.algo,
             allow_external_wordlist=args.allow_external_wordlist,
             allow_external_hash_file=args.allow_external_hash_file,
         )
-        return 0
-
-    output_dir = _setup_output_dir(args.output_dir)
-
-    console.print("[bold blue]=== Real-Time Terminal Hash Cracker ===[/]")
-
-    # Resume support.
-    resume_data = _load_resume(output_dir)
-    if resume_data:
-        resume = input("[!] Resume previous session? (y/n): ").strip().lower() == "y"
-        if resume:
-            hashes = resume_data.get("hashes") or []
-            if not hashes:
-                console.print("[yellow]⚠️ Resume file is empty or invalid; starting new job.[/]")
-            else:
-                cfg = CrackJobConfig(
-                    hashes=hashes,
-                    wordlist_path=resume_data.get("wordlist_path", "wordlist/rockyou.txt"),
-                    max_bruteforce_length=int(resume_data.get("max_bruteforce_length", 5)),
-                    use_multiprocessing=bool(resume_data.get("use_multiprocessing", True)),
-                    max_wordlist_lines=resume_data.get("max_wordlist_lines"),
-                    output_dir=output_dir,
-                    attack_order=resume_data.get("attack_order") or [
-                        "dictionary",
-                        "rules",
-                        "mask",
-                        "bruteforce",
-                    ],
-                    enable_rules=bool(resume_data.get("enable_rules", True)),
-                    enable_mask=bool(resume_data.get("enable_mask", False)),
-                    mask_patterns=resume_data.get("mask_patterns"),
-                    max_mask_candidates=resume_data.get("max_mask_candidates"),
-                    ruleset=resume_data.get("ruleset") or list(DEFAULT_RULESET),
-                    max_rule_candidates=resume_data.get("max_rule_candidates"),
-                    max_rule_variants_per_word=resume_data.get(
-                        "max_rule_variants_per_word", 48
-                    ),
-                    algo_override=resume_data.get("algo_override"),
-                    allow_external_wordlist=bool(
-                        resume_data.get("allow_external_wordlist", False)
-                    ),
-                    allow_external_hash_file=bool(
-                        resume_data.get("allow_external_hash_file", False)
-                    ),
-                )
-                try:
-                    _run_job_and_report(output_dir, cfg)
-                except CrackerError as exc:
-                    console.print(f"[red]❌ {exc}[/]")
-                    logging.exception("Resume job failed")
-                    return 1
-                return 0
-
-    if args.hash:
-        hashes = [args.hash.strip()] if args.hash.strip() else []
-    elif args.hash_file:
+        if args.output_dir:
+            watch_kwargs["output_root"] = args.output_dir
         try:
-            hashes = load_hashes_from_file(
-                args.hash_file, allow_external=args.allow_external_hash_file
-            )
+            watch_folder(**watch_kwargs)
+        except KeyboardInterrupt:
+            console.print("\n[yellow]Interrupted; stopping watch mode.[/]")
+            return 130
         except CrackerError as exc:
             console.print(f"[red]❌ {exc}[/]")
-            logging.exception("Hash file issue")
             return 1
-    else:
-        hashes = _interactive_choose_hashes(args.allow_external_hash_file)
+        return 0
 
-    if not hashes:
-        console.print("[red]❌ No hashes provided; exiting.[/]")
-        return 1
-
-    wordlist = args.wordlist or _interactive_choose_wordlist()
-    maxlen = args.maxlen if args.maxlen is not None else _interactive_max_length()
-
-    cfg = CrackJobConfig(
-        hashes=hashes,
-        wordlist_path=wordlist,
-        max_bruteforce_length=maxlen,
-        use_multiprocessing=not args.no_mp,
-        max_wordlist_lines=args.max_lines,
-        output_dir=output_dir,
-        attack_order=attack_order or ["dictionary", "rules", "mask", "bruteforce"],
-        enable_rules=enable_rules,
-        enable_mask=enable_mask,
-        mask_patterns=mask_patterns,
-        max_mask_candidates=args.max_mask_candidates,
-        ruleset=ruleset,
-        max_rule_candidates=args.max_rule_candidates,
-        max_rule_variants_per_word=(
-            args.max_rule_variants if args.max_rule_variants is not None else 48
-        ),
-        algo_override=args.algo,
-        allow_external_wordlist=args.allow_external_wordlist,
-        allow_external_hash_file=args.allow_external_hash_file,
-    )
-
+    output_dir, log_handler, prev_log_level = _setup_output_dir(args.output_dir)
     try:
-        _run_job_and_report(output_dir, cfg)
-    except CrackerError as exc:
-        console.print(f"[red]❌ {exc}[/]")
-        logging.exception("Cracker job failed")
-        return 1
+        console.print("[bold blue]=== Real-Time Terminal Hash Cracker ===[/]")
 
-    return 0
+        # Resume support.
+        resume_data = _load_resume(output_dir)
+        if resume_data:
+            resume = input("[!] Resume previous session? (y/n): ").strip().lower() == "y"
+            if resume:
+                hashes = resume_data.get("hashes") or []
+                if not isinstance(hashes, list) or not hashes:
+                    console.print(
+                        "[yellow]⚠️ Resume file is empty or invalid; starting new job.[/]"
+                    )
+                else:
+                    try:
+                        raw_variants = resume_data.get("max_rule_variants_per_word")
+                        cfg = CrackJobConfig(
+                            hashes=hashes,
+                            wordlist_path=resume_data.get(
+                                "wordlist_path", "wordlist/rockyou.txt"
+                            ),
+                            max_bruteforce_length=int(
+                                resume_data.get("max_bruteforce_length", 5)
+                            ),
+                            use_multiprocessing=bool(
+                                resume_data.get("use_multiprocessing", True)
+                            ),
+                            max_wordlist_lines=resume_data.get("max_wordlist_lines"),
+                            output_dir=output_dir,
+                            attack_order=resume_data.get("attack_order")
+                            or [
+                                "dictionary",
+                                "rules",
+                                "mask",
+                                "bruteforce",
+                            ],
+                            enable_rules=bool(resume_data.get("enable_rules", True)),
+                            enable_mask=bool(resume_data.get("enable_mask", False)),
+                            mask_patterns=resume_data.get("mask_patterns"),
+                            max_mask_candidates=resume_data.get("max_mask_candidates"),
+                            ruleset=resume_data.get("ruleset") or list(DEFAULT_RULESET),
+                            max_rule_candidates=resume_data.get("max_rule_candidates"),
+                            max_rule_variants_per_word=(
+                                48 if raw_variants is None else int(raw_variants)
+                            ),
+                            algo_override=resume_data.get("algo_override"),
+                            allow_external_wordlist=bool(
+                                resume_data.get("allow_external_wordlist", False)
+                            ),
+                            allow_external_hash_file=bool(
+                                resume_data.get("allow_external_hash_file", False)
+                            ),
+                        )
+                        _run_job_and_report(output_dir, cfg)
+                    except (TypeError, ValueError, CrackerError) as exc:
+                        console.print(f"[red]❌ {exc}[/]")
+                        logging.exception("Resume job failed")
+                        return 1
+                    return 0
+
+        if args.hash:
+            hashes = [args.hash.strip()] if args.hash.strip() else []
+        elif args.hash_file:
+            try:
+                hashes = load_hashes_from_file(
+                    args.hash_file, allow_external=args.allow_external_hash_file
+                )
+            except CrackerError as exc:
+                console.print(f"[red]❌ {exc}[/]")
+                logging.exception("Hash file issue")
+                return 1
+        else:
+            hashes = _interactive_choose_hashes(args.allow_external_hash_file)
+
+        if not hashes:
+            console.print("[red]❌ No hashes provided; exiting.[/]")
+            return 1
+
+        wordlist = args.wordlist or _interactive_choose_wordlist()
+        maxlen = args.maxlen if args.maxlen is not None else _interactive_max_length()
+
+        cfg = CrackJobConfig(
+            hashes=hashes,
+            wordlist_path=wordlist,
+            max_bruteforce_length=maxlen,
+            use_multiprocessing=not args.no_mp,
+            max_wordlist_lines=args.max_lines,
+            output_dir=output_dir,
+            attack_order=attack_order or ["dictionary", "rules", "mask", "bruteforce"],
+            enable_rules=enable_rules,
+            enable_mask=enable_mask,
+            mask_patterns=mask_patterns,
+            max_mask_candidates=args.max_mask_candidates,
+            ruleset=ruleset,
+            max_rule_candidates=args.max_rule_candidates,
+            max_rule_variants_per_word=(
+                args.max_rule_variants if args.max_rule_variants is not None else 48
+            ),
+            algo_override=args.algo,
+            allow_external_wordlist=args.allow_external_wordlist,
+            allow_external_hash_file=args.allow_external_hash_file,
+        )
+
+        try:
+            _run_job_and_report(output_dir, cfg)
+        except CrackerError as exc:
+            console.print(f"[red]❌ {exc}[/]")
+            logging.exception("Cracker job failed")
+            return 1
+
+        return 0
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Interrupted; exiting.[/]")
+        return 130
+    except EOFError:
+        console.print("\n[red]❌ Unexpected end of input; exiting.[/]")
+        return 1
+    finally:
+        _cleanup_logging(log_handler, prev_log_level)
 
 
 if __name__ == "__main__":

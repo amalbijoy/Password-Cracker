@@ -10,13 +10,17 @@ It focuses on:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import hmac
 import itertools
 import logging
-
+import os
+import re
 import string
+import sys
 from dataclasses import dataclass
-from typing import Iterable, Optional, Sequence
+from typing import Callable, Iterable, Optional, Sequence
 
 import bcrypt
 from argon2 import PasswordHasher, exceptions as argon2_exceptions
@@ -100,6 +104,61 @@ MASK_TOKENS = {
 LEET_TABLE = str.maketrans({"a": "@", "e": "3", "i": "1", "o": "0", "s": "$", "t": "7"})
 
 
+_HASHLIB_ALGOS: dict[str, Callable[[bytes], hashlib._Hash]] = {
+    "md5": hashlib.md5,
+    "sha1": hashlib.sha1,
+    "sha256": hashlib.sha256,
+    "sha512": hashlib.sha512,
+    "sha3_256": hashlib.sha3_256,
+    "sha3_512": hashlib.sha3_512,
+}
+
+
+def _worker_count() -> int:
+    return max(1, os.cpu_count() or 1)
+
+
+def _progress_disabled() -> bool:
+    return sys.stderr is None or not sys.stderr.isatty()
+
+
+def _validate_chunk_size(chunk_size: int) -> int:
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
+        raise ValueError("chunk_size must be an integer >= 1")
+    return chunk_size
+
+
+def _run_pool_search(
+    worker: Callable[[tuple[str, str, str]], Optional[str]],
+    task_args: Iterable[tuple[str, str, str]],
+    *,
+    chunk_size: int,
+    total: Optional[int],
+    desc: str,
+) -> Optional[str]:
+    from multiprocessing import Pool
+
+    pool = Pool(processes=_worker_count())
+    completed = False
+    try:
+        for result in tqdm(
+            pool.imap_unordered(worker, task_args, chunksize=chunk_size),
+            total=total,
+            desc=desc,
+            disable=_progress_disabled(),
+        ):
+            if result:
+                pool.terminate()
+                return result
+        completed = True
+        pool.close()
+        return None
+    finally:
+        if not completed:
+            pool.terminate()
+        pool.join()
+
+
 def hash_for_testing(password: str, algo: str = "md5") -> str:
     """
     Helper for quickly generating hashes in examples or tests.
@@ -108,11 +167,15 @@ def hash_for_testing(password: str, algo: str = "md5") -> str:
     simple: it always generates a fresh salted hash for bcrypt/argon2.
     """
     algo = algo.lower()
+    if algo not in SUPPORTED_ALGOS:
+        raise ValueError(
+            f"Unsupported algorithm '{algo}'. Supported: {', '.join(SUPPORTED_ALGOS)}"
+        )
     if algo == "bcrypt":
-        return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+        return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
     if algo == "argon2":
         return ph.hash(password)
-    return getattr(hashlib, algo)(password.encode()).hexdigest()
+    return _HASHLIB_ALGOS[algo](password.encode("utf-8")).hexdigest()
 
 
 def detect_hash_algo(hash_str: str) -> Optional[str]:
@@ -122,12 +185,16 @@ def detect_hash_algo(hash_str: str) -> Optional[str]:
     so length-only detection intentionally resolves to SHA-256/SHA-512.
     Use an explicit algorithm override when the SHA-3 family is required.
     """
-    import re
+    if not isinstance(hash_str, str):
+        return None
+    normalized = hash_str.strip()
+    if not normalized:
+        return None
 
     for pattern, algo in HASH_PATTERNS:
         if algo in {"sha3_256", "sha3_512"}:
             continue
-        if re.match(pattern, hash_str):
+        if re.fullmatch(pattern, normalized):
             return algo
     return None
 
@@ -139,17 +206,39 @@ def hash_password(password: str, algo: str, target_hash: str) -> bool:
     This mirrors the behavior from the original scripts but is side-effect free
     except for logging on unexpected errors.
     """
+    if not isinstance(password, str) or not isinstance(target_hash, str):
+        return False
     algo = algo.lower()
+    target = target_hash.strip()
+    if not target or algo not in SUPPORTED_ALGOS:
+        return False
     try:
         if algo == "bcrypt":
-            return bcrypt.checkpw(password.encode(), target_hash.encode())
+            password_bytes = password.encode("utf-8")
+            if len(password_bytes) > 72:
+                return False
+            try:
+                return bcrypt.checkpw(password_bytes, target.encode("utf-8"))
+            except ValueError:
+                logging.debug("Skipping invalid bcrypt input/hash")
+                return False
         if algo == "argon2":
             try:
-                ph.verify(target_hash, password)
+                ph.verify(target, password)
                 return True
             except argon2_exceptions.VerifyMismatchError:
                 return False
-        return getattr(hashlib, algo)(password.encode()).hexdigest() == target_hash
+            except (
+                argon2_exceptions.InvalidHashError,
+                argon2_exceptions.VerificationError,
+            ):
+                logging.debug("Skipping invalid argon2 hash")
+                return False
+        digest = _HASHLIB_ALGOS[algo](password.encode("utf-8")).hexdigest()
+        return hmac.compare_digest(
+            digest.encode("ascii"),
+            target.lower().encode("utf-8"),
+        )
     except Exception:
         logging.exception("Hashing error for algo=%s", algo)
         return False
@@ -164,20 +253,22 @@ def _verify_worker(args: tuple[str, str, str]) -> Optional[str]:
 
 def _materialize_candidates(
     candidates: Iterable[str], max_candidates: Optional[int]
-) -> tuple[list[str], Optional[int]]:
-    if isinstance(candidates, list):
-        base = candidates
+) -> tuple[list[str], int]:
+    if max_candidates is not None:
+        if isinstance(max_candidates, bool) or not isinstance(max_candidates, int) or max_candidates < 0:
+            raise ValueError("max_candidates must be an integer >= 0")
+        if max_candidates == 0:
+            return [], 0
+        base = list(itertools.islice(candidates, max_candidates))
     else:
         base = list(candidates)
 
-    if max_candidates is not None:
-        base = base[:max_candidates]
-        total = max_candidates
-    else:
-        total = len(base)
-
-    normalized = [str(item).strip() for item in base if str(item).strip()]
-    return normalized, total
+    normalized = [
+        str(item).strip()
+        for item in base
+        if item is not None and str(item).strip()
+    ]
+    return normalized, len(normalized)
 
 
 @dataclass
@@ -197,35 +288,35 @@ def run_dictionary_attack(config: DictionaryAttackConfig) -> Optional[str]:
     This is the core engine; higher layers are responsible for loading
     wordlists from disk and providing an iterator of candidates.
     """
-    hash_to_crack = config.hash_to_crack
-    algo = config.algo
+    hash_to_crack = config.hash_to_crack.strip()
+    algo = config.algo.lower()
+    chunk_size = _validate_chunk_size(config.chunk_size)
 
     candidate_list, total = _materialize_candidates(
         config.candidates, config.max_candidates
     )
-    if not candidate_list:
+    if not hash_to_crack or not candidate_list:
         return None
 
     if config.use_multiprocessing:
-        from multiprocessing import Pool, cpu_count
-
-        with Pool(cpu_count()) as pool:
-            for result in tqdm(
-                pool.imap_unordered(
-                    _verify_worker,
-                    ((c, algo, hash_to_crack) for c in candidate_list),
-                    chunksize=config.chunk_size,
-                ),
+        task_args = ((c, algo, hash_to_crack) for c in candidate_list)
+        with contextlib.closing(task_args):
+            return _run_pool_search(
+                _verify_worker,
+                task_args,
+                chunk_size=chunk_size,
                 total=total,
                 desc=f"[Dict:{algo}]",
-            ):
-                if result:
-                    pool.terminate()
-                    return result
-    else:
-        for word in tqdm(candidate_list, total=total, desc=f"[Dict:{algo}]"):
-            if hash_password(word, algo, hash_to_crack):
-                return word
+            )
+
+    for word in tqdm(
+        candidate_list,
+        total=total,
+        desc=f"[Dict:{algo}]",
+        disable=_progress_disabled(),
+    ):
+        if hash_password(word, algo, hash_to_crack):
+            return word
 
     return None
 
@@ -301,8 +392,14 @@ class RuleAttackConfig:
 
 
 def _iter_rule_candidates(config: RuleAttackConfig) -> Iterable[str]:
+    if config.max_variants_per_word <= 0:
+        return
+    if config.max_candidates is not None and config.max_candidates <= 0:
+        return
     produced = 0
     for word in config.base_words:
+        if word is None:
+            continue
         base = str(word).strip()
         if not base:
             continue
@@ -317,28 +414,45 @@ def _iter_rule_candidates(config: RuleAttackConfig) -> Iterable[str]:
 
 
 def run_rule_attack(config: RuleAttackConfig) -> Optional[str]:
+    if config.max_candidates is not None:
+        if (
+            isinstance(config.max_candidates, bool)
+            or not isinstance(config.max_candidates, int)
+            or config.max_candidates < 0
+        ):
+            raise ValueError("max_candidates must be an integer >= 0")
+    chunk_size = _validate_chunk_size(config.chunk_size)
+    hash_to_crack = config.hash_to_crack.strip()
+    algo = config.algo.lower()
+    if (
+        not hash_to_crack
+        or config.max_variants_per_word <= 0
+        or config.max_candidates == 0
+    ):
+        return None
+
     total = config.max_candidates
     iterable = _iter_rule_candidates(config)
 
-    if config.use_multiprocessing:
-        from multiprocessing import Pool, cpu_count
-
-        with Pool(cpu_count()) as pool:
-            for result in tqdm(
-                pool.imap_unordered(
+    with contextlib.closing(iterable):
+        if config.use_multiprocessing:
+            task_args = ((c, algo, hash_to_crack) for c in iterable)
+            with contextlib.closing(task_args):
+                return _run_pool_search(
                     _verify_worker,
-                    ((c, config.algo, config.hash_to_crack) for c in iterable),
-                    chunksize=config.chunk_size,
-                ),
-                total=total,
-                desc=f"[Rules:{config.algo}]",
-            ):
-                if result:
-                    pool.terminate()
-                    return result
-    else:
-        for candidate in tqdm(iterable, total=total, desc=f"[Rules:{config.algo}]"):
-            if hash_password(candidate, config.algo, config.hash_to_crack):
+                    task_args,
+                    chunk_size=chunk_size,
+                    total=total,
+                    desc=f"[Rules:{algo}]",
+                )
+
+        for candidate in tqdm(
+            iterable,
+            total=total,
+            desc=f"[Rules:{algo}]",
+            disable=_progress_disabled(),
+        ):
+            if hash_password(candidate, algo, hash_to_crack):
                 return candidate
 
     return None
@@ -382,6 +496,8 @@ def _iter_mask_candidates(
     masks: Sequence[str],
     max_candidates: Optional[int],
 ) -> Iterable[str]:
+    if max_candidates is not None and max_candidates <= 0:
+        return
     produced = 0
     for mask in masks:
         charsets = _mask_to_charsets(mask)
@@ -395,7 +511,17 @@ def _iter_mask_candidates(
 
 
 def run_mask_attack(config: MaskAttackConfig) -> Optional[str]:
-    if not config.masks:
+    if config.max_candidates is not None:
+        if (
+            isinstance(config.max_candidates, bool)
+            or not isinstance(config.max_candidates, int)
+            or config.max_candidates < 0
+        ):
+            raise ValueError("max_candidates must be an integer >= 0")
+    chunk_size = _validate_chunk_size(config.chunk_size)
+    hash_to_crack = config.hash_to_crack.strip()
+    algo = config.algo.lower()
+    if not config.masks or not hash_to_crack or config.max_candidates == 0:
         return None
 
     total = config.max_candidates
@@ -408,25 +534,25 @@ def run_mask_attack(config: MaskAttackConfig) -> Optional[str]:
 
     iterable = _iter_mask_candidates(config.masks, config.max_candidates)
 
-    if config.use_multiprocessing:
-        from multiprocessing import Pool, cpu_count
-
-        with Pool(cpu_count()) as pool:
-            for result in tqdm(
-                pool.imap_unordered(
+    with contextlib.closing(iterable):
+        if config.use_multiprocessing:
+            task_args = ((c, algo, hash_to_crack) for c in iterable)
+            with contextlib.closing(task_args):
+                return _run_pool_search(
                     _verify_worker,
-                    ((c, config.algo, config.hash_to_crack) for c in iterable),
-                    chunksize=config.chunk_size,
-                ),
-                total=total,
-                desc=f"[Mask:{config.algo}]",
-            ):
-                if result:
-                    pool.terminate()
-                    return result
-    else:
-        for candidate in tqdm(iterable, total=total, desc=f"[Mask:{config.algo}]"):
-            if hash_password(candidate, config.algo, config.hash_to_crack):
+                    task_args,
+                    chunk_size=chunk_size,
+                    total=total,
+                    desc=f"[Mask:{algo}]",
+                )
+
+        for candidate in tqdm(
+            iterable,
+            total=total,
+            desc=f"[Mask:{algo}]",
+            disable=_progress_disabled(),
+        ):
+            if hash_password(candidate, algo, hash_to_crack):
                 return candidate
 
     return None
@@ -455,30 +581,58 @@ def run_bruteforce_attack(config: BruteForceConfig) -> Optional[str]:
 
     This is a slightly generalized version of the original `brute_force_crack`.
     """
-    from multiprocessing import Pool, cpu_count
+    if (
+        isinstance(config.max_length, bool)
+        or not isinstance(config.max_length, int)
+        or config.max_length < 1
+    ):
+        raise ValueError("max_length must be an integer >= 1")
+    chunk_size = _validate_chunk_size(config.chunk_size)
+    if not config.charset:
+        raise ValueError("charset must not be empty")
 
-    charset = config.charset
-    algo = config.algo
-    hash_to_crack = config.hash_to_crack
+    charset = "".join(dict.fromkeys(config.charset))
+    algo = config.algo.lower()
+    hash_to_crack = config.hash_to_crack.strip()
+    if not hash_to_crack:
+        return None
+
+    if config.use_multiprocessing:
+        from multiprocessing import Pool
+
+        pool = Pool(processes=_worker_count())
+        completed = False
+        try:
+            for length in range(1, config.max_length + 1):
+                combos = itertools.product(charset, repeat=length)
+                task_args = (("".join(c), algo, hash_to_crack) for c in combos)
+                with contextlib.closing(task_args):
+                    for result in tqdm(
+                        pool.imap_unordered(
+                            _brute_worker, task_args, chunksize=chunk_size
+                        ),
+                        desc=f"[Brute:{length}:{algo}]",
+                        disable=_progress_disabled(),
+                    ):
+                        if result:
+                            pool.terminate()
+                            return result
+            completed = True
+            pool.close()
+            return None
+        finally:
+            if not completed:
+                pool.terminate()
+            pool.join()
 
     for length in range(1, config.max_length + 1):
         combos = itertools.product(charset, repeat=length)
         task_args = (("".join(c), algo, hash_to_crack) for c in combos)
-
-        if config.use_multiprocessing:
-            with Pool(cpu_count()) as pool:
-                for result in tqdm(
-                    pool.imap_unordered(
-                        _brute_worker, task_args, chunksize=config.chunk_size
-                    ),
-                    desc=f"[Brute:{length}:{algo}]",
-                ):
-                    if result:
-                        pool.terminate()
-                        return result
-        else:
+        with contextlib.closing(task_args):
             for args in tqdm(
-                task_args, desc=f"[Brute:{length}:{algo}][NoMP]"
+                task_args,
+                desc=f"[Brute:{length}:{algo}][NoMP]",
+                disable=_progress_disabled(),
             ):
                 result = _brute_worker(args)
                 if result:

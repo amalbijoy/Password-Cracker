@@ -13,13 +13,28 @@ def parse_args():
     return parser.parse_args()
 
 def clean_virtualenv(venv_dir):
-    if os.path.exists(venv_dir):
+    if os.path.islink(venv_dir):
+        print(f"🧹 Removing virtual environment symlink at {venv_dir}")
+        os.unlink(venv_dir)
+    elif os.path.isdir(venv_dir):
         print(f"🧹 Removing existing virtual environment at {venv_dir}")
         shutil.rmtree(venv_dir)
+    elif os.path.lexists(venv_dir):
+        raise RuntimeError(f"Refusing to remove non-directory path: {venv_dir}")
 
 def is_venv_broken(venv_dir):
+    if not os.path.lexists(venv_dir):
+        return False
+    if not os.path.isdir(venv_dir):
+        return True
+    python_path = get_venv_executable(venv_dir, "python")
     pip_path = get_venv_executable(venv_dir, "pip")
-    return not os.path.exists(pip_path)
+    for exe in (python_path, pip_path):
+        if not os.path.isfile(exe):
+            return True
+        if os.name != "nt" and not os.access(exe, os.X_OK):
+            return True
+    return False
 
 def create_virtualenv(venv_dir):
     subprocess.check_call([sys.executable, "-m", "venv", venv_dir])
@@ -32,15 +47,15 @@ def get_venv_executable(venv_dir, executable):
     return os.path.join(venv_dir, "bin", executable)
 
 def install_requirements(venv_dir, req_file, upgrade_pip):
-    pip_path = get_venv_executable(venv_dir, "pip")
-    if not os.path.exists(req_file):
+    python_path = get_venv_executable(venv_dir, "python")
+    if not os.path.isfile(req_file):
         print(f"❌ {req_file} not found.")
         sys.exit(1)
     try:
         if upgrade_pip:
-            subprocess.check_call([pip_path, "install", "--upgrade", "pip"])
+            subprocess.check_call([python_path, "-m", "pip", "install", "--upgrade", "pip"])
             print("⬆️ Upgraded pip")
-        subprocess.check_call([pip_path, "install", "-r", req_file])
+        subprocess.check_call([python_path, "-m", "pip", "install", "-r", req_file])
         print(f"✅ Installed packages from {req_file}")
     except subprocess.CalledProcessError as e:
         print(f"❌ pip install failed with exit code {e.returncode}")
@@ -63,6 +78,10 @@ def main():
     args = parse_args()
     venv_dir = args.venv_dir
     req_file = args.req_file
+
+    if not os.path.isfile(req_file):
+        print(f"❌ {req_file} not found.")
+        sys.exit(1)
 
     if args.clean or is_venv_broken(venv_dir):
         clean_virtualenv(venv_dir)

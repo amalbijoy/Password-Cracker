@@ -97,12 +97,12 @@ def list_wordlists(base_dir: Optional[str] = None) -> List[str]:
     """
     if base_dir is None:
         base_dir = os.path.join(os.getcwd(), "wordlist")
-    if not os.path.exists(base_dir):
-        os.makedirs(base_dir)
+    os.makedirs(base_dir, exist_ok=True)
     return [
         os.path.join("wordlist", f)
-        for f in os.listdir(base_dir)
-        if f.endswith((".txt", ".lst"))
+        for f in sorted(os.listdir(base_dir))
+        if f.lower().endswith((".txt", ".lst"))
+        and os.path.isfile(os.path.join(base_dir, f))
     ]
 
 
@@ -121,17 +121,26 @@ def load_hashes_from_file(
         return [line.strip() for line in f if line.strip()]
 
 
+def _validate_int_range(value: object, name: str, min_value: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
+        raise InvalidConfigError(f"{name} must be an integer >= {min_value}")
+
+
 def _validate_config(config: CrackJobConfig) -> None:
-    if config.max_bruteforce_length < 1:
-        raise InvalidConfigError("max_bruteforce_length must be >= 1")
-    if config.max_rule_variants_per_word < 1:
-        raise InvalidConfigError("max_rule_variants_per_word must be >= 1")
-    if config.max_mask_candidates is not None and config.max_mask_candidates < 1:
-        raise InvalidConfigError("max_mask_candidates must be >= 1")
-    if config.max_rule_candidates is not None and config.max_rule_candidates < 1:
-        raise InvalidConfigError("max_rule_candidates must be >= 1")
-    if config.algo_override:
-        algo = config.algo_override.lower()
+    _validate_int_range(config.max_bruteforce_length, "max_bruteforce_length", 1)
+    _validate_int_range(
+        config.max_rule_variants_per_word, "max_rule_variants_per_word", 1
+    )
+    if config.max_wordlist_lines is not None:
+        _validate_int_range(config.max_wordlist_lines, "max_wordlist_lines", 0)
+    if config.max_mask_candidates is not None:
+        _validate_int_range(config.max_mask_candidates, "max_mask_candidates", 1)
+    if config.max_rule_candidates is not None:
+        _validate_int_range(config.max_rule_candidates, "max_rule_candidates", 1)
+    if config.algo_override is not None:
+        if not isinstance(config.algo_override, str):
+            raise InvalidConfigError("algo_override must be a string")
+        algo = config.algo_override.strip().lower()
         if algo not in SUPPORTED_ALGOS:
             raise InvalidConfigError(
                 f"Unknown algo '{config.algo_override}'. Supported: {', '.join(SUPPORTED_ALGOS)}"
@@ -162,15 +171,28 @@ def run_crack_job(config: CrackJobConfig) -> CrackJobResult:
 
     # Load wordlist once for efficiency.
     words = _load_wordlist(wordlist_resolution.path, config.max_wordlist_lines)
-    common_candidates = list(config.common_passwords or COMMON_PASSWORDS)
+    common_candidates = list(
+        COMMON_PASSWORDS
+        if config.common_passwords is None
+        else config.common_passwords
+    )
 
     mask_patterns = config.mask_patterns
     if config.enable_mask and not mask_patterns:
         mask_patterns = DEFAULT_MASKS
 
-    for h in config.hashes:
-        algo = config.algo_override.lower() if config.algo_override else detect_hash_algo(h)
-        if not algo:
+    algo_override = (
+        config.algo_override.strip().lower()
+        if config.algo_override is not None
+        else None
+    )
+
+    for raw_hash in config.hashes:
+        if not isinstance(raw_hash, str):
+            raise InvalidConfigError("All hashes must be strings")
+        h = raw_hash.strip()
+        algo = algo_override if algo_override else detect_hash_algo(h)
+        if not h or not algo:
             results.failed.append(h)
             continue
 
@@ -256,9 +278,13 @@ def write_results(output_dir: str, result: CrackJobResult) -> None:
         with open(cracked_path, "w", encoding="utf-8") as f:
             for h, pwd in result.cracked:
                 f.write(f"{h} -> {pwd}\n")
+    elif os.path.isfile(cracked_path):
+        os.remove(cracked_path)
 
     if result.failed:
         with open(failed_path, "w", encoding="utf-8") as f:
             for h in result.failed:
                 f.write(f"{h}\n")
+    elif os.path.isfile(failed_path):
+        os.remove(failed_path)
 
