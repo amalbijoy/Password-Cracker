@@ -3,11 +3,14 @@ HTTP API layer for the password cracker.
 
 This module exposes a small Flask application that translates HTTP
 requests into calls on the application service layer (`cracker.app`).
+By default, it accepts localhost requests only and refuses external-path
+overrides unless the server is started with `CRACKER_ALLOW_EXTERNAL_PATHS=1`.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Dict, List, Optional, Sequence
 
 from flask import Flask, jsonify, request
@@ -20,6 +23,13 @@ from .security import CrackerError, InvalidConfigError
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024
+
+ALLOW_EXTERNAL_PATHS_ENV = "CRACKER_ALLOW_EXTERNAL_PATHS"
+
+
+def _external_paths_enabled() -> bool:
+    """Return True only when the operator explicitly opted into external paths."""
+    return os.environ.get(ALLOW_EXTERNAL_PATHS_ENV, "").strip() == "1"
 
 
 @app.before_request
@@ -178,6 +188,20 @@ def crack() -> Any:
         allow_external_wordlist = _parse_bool_field(
             payload, "allow_external_wordlist", False
         )
+        if (
+            allow_external_hash_file or allow_external_wordlist
+        ) and not _external_paths_enabled():
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            "External path overrides are disabled on this server; "
+                            f"set {ALLOW_EXTERNAL_PATHS_ENV}=1 to enable"
+                        )
+                    }
+                ),
+                403,
+            )
         hashes = _parse_hash_inputs(payload, allow_external_hash_file)
         if not hashes:
             return jsonify({"error": "No hashes provided"}), 400

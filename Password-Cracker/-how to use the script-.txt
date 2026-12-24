@@ -24,4 +24,5 @@
 
 >Safety defaults:
 - Wordlists must be inside wordlist/ unless you pass --allow-external-wordlist
-- API is local-only by default (see README for details)
+- Hash files must be inside the working directory unless you pass --allow-external-hash-file
+- HTTP API (python -m cracker.api) listens on 127.0.0.1:5000, accepts localhost requests only, and rejects external wordlist/hash file overrides unless started with CRACKER_ALLOW_EXTERNAL_PATHS=1
