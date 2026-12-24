@@ -304,6 +304,15 @@ def test_api_validation_algo_and_json_error_handlers(tmp_path, monkeypatch):
     assert not_found.status_code == 404
     assert not_found.is_json
 
+    # Non-boolean external path override flags rejected
+    for bad_flag_payload in (
+        {"hash": "abc", "wordlist": str(wordlist_path), "allow_external_wordlist": "true"},
+        {"hash": "abc", "wordlist": str(wordlist_path), "allow_external_hash_file": 1},
+    ):
+        resp = client.post("/crack", json=bad_flag_payload)
+        assert resp.status_code == 400, bad_flag_payload
+        assert resp.is_json
+
     # Unexpected 500 returns JSON without HTML traceback
     def boom(_cfg):
         raise RuntimeError("sensitive internal detail")
@@ -316,6 +325,215 @@ def test_api_validation_algo_and_json_error_handlers(tmp_path, monkeypatch):
     assert err_resp.status_code == 500
     assert err_resp.is_json
     assert err_resp.get_json() == {"error": "Internal error"}
+
+
+def test_api_external_paths_refused_by_default_and_gated_by_env(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    wordlist_dir = workspace / "wordlist"
+    wordlist_dir.mkdir(parents=True)
+    local_wordlist = wordlist_dir / "local.txt"
+    local_wordlist.write_text("secret\n", encoding="latin-1")
+
+    external_dir = tmp_path / "external"
+    external_dir.mkdir()
+    external_wordlist = external_dir / "outside_words.txt"
+    external_wordlist.write_text("extpass\n", encoding="latin-1")
+
+    local_hash = hashlib.md5(b"secret").hexdigest()
+    ext_hash = hashlib.md5(b"extpass").hexdigest()
+
+    external_hash_file = external_dir / "outside_hashes.txt"
+    external_hash_file.write_text(f"{local_hash}\n", encoding="utf-8")
+
+    external_combo_hash_file = external_dir / "outside_combo_hashes.txt"
+    external_combo_hash_file.write_text(f"{ext_hash}\n", encoding="utf-8")
+
+    monkeypatch.chdir(workspace)
+    monkeypatch.delenv(api.ALLOW_EXTERNAL_PATHS_ENV, raising=False)
+
+    client = api.app.test_client()
+
+    # Default (env unset): request with allow_external_wordlist=True is refused (403)
+    resp = client.post(
+        "/crack",
+        json={
+            "hash": ext_hash,
+            "wordlist": str(external_wordlist),
+            "allow_external_wordlist": True,
+            "attack_order": ["dictionary"],
+            "enable_rules": False,
+            "use_multiprocessing": False,
+        },
+    )
+    assert resp.status_code == 403
+    assert resp.is_json
+    assert api.ALLOW_EXTERNAL_PATHS_ENV in resp.get_json()["error"]
+
+    # Default (env unset): request with allow_external_hash_file=True is refused (403)
+    resp = client.post(
+        "/crack",
+        json={
+            "hash_file": str(external_hash_file),
+            "wordlist": "wordlist/local.txt",
+            "allow_external_hash_file": True,
+            "attack_order": ["dictionary"],
+            "enable_rules": False,
+            "use_multiprocessing": False,
+        },
+    )
+    assert resp.status_code == 403
+    assert resp.is_json
+    assert api.ALLOW_EXTERNAL_PATHS_ENV in resp.get_json()["error"]
+
+    # Default (env unset): external paths without override flags are blocked (400)
+    resp = client.post(
+        "/crack",
+        json={
+            "hash": ext_hash,
+            "wordlist": str(external_wordlist),
+            "attack_order": ["dictionary"],
+            "use_multiprocessing": False,
+        },
+    )
+    assert resp.status_code == 400
+    assert resp.is_json
+
+    resp = client.post(
+        "/crack",
+        json={
+            "hash_file": str(external_hash_file),
+            "wordlist": "wordlist/local.txt",
+            "attack_order": ["dictionary"],
+            "use_multiprocessing": False,
+        },
+    )
+    assert resp.status_code == 400
+    assert resp.is_json
+
+    # Explicit False flags with workspace files still succeed when env is unset
+    resp = client.post(
+        "/crack",
+        json={
+            "hash": local_hash,
+            "wordlist": "wordlist/local.txt",
+            "allow_external_wordlist": False,
+            "allow_external_hash_file": False,
+            "attack_order": ["dictionary"],
+            "enable_rules": False,
+            "use_multiprocessing": False,
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.get_json()["cracked"] == [{"hash": local_hash, "password": "secret"}]
+
+    # Non-"1" env var values keep external path overrides disabled
+    for disabled_val in ("", "0", "false", "true", "yes"):
+        monkeypatch.setenv(api.ALLOW_EXTERNAL_PATHS_ENV, disabled_val)
+        resp = client.post(
+            "/crack",
+            json={
+                "hash": ext_hash,
+                "wordlist": str(external_wordlist),
+                "allow_external_wordlist": True,
+                "attack_order": ["dictionary"],
+                "use_multiprocessing": False,
+            },
+        )
+        assert resp.status_code == 403, f"Expected 403 for env={disabled_val!r}"
+
+    # Explicit opt-in: CRACKER_ALLOW_EXTERNAL_PATHS=1
+    monkeypatch.setenv(api.ALLOW_EXTERNAL_PATHS_ENV, "1")
+
+    # Even when server opts in, omitting the per-request flag still blocks external paths
+    resp = client.post(
+        "/crack",
+        json={
+            "hash": ext_hash,
+            "wordlist": str(external_wordlist),
+            "attack_order": ["dictionary"],
+            "use_multiprocessing": False,
+        },
+    )
+    assert resp.status_code == 400
+
+    resp = client.post(
+        "/crack",
+        json={
+            "hash_file": str(external_hash_file),
+            "wordlist": "wordlist/local.txt",
+            "attack_order": ["dictionary"],
+            "use_multiprocessing": False,
+        },
+    )
+    assert resp.status_code == 400
+
+    # With server opt-in + allow_external_wordlist=True, external wordlist succeeds
+    resp = client.post(
+        "/crack",
+        json={
+            "hash": ext_hash,
+            "wordlist": str(external_wordlist),
+            "allow_external_wordlist": True,
+            "attack_order": ["dictionary"],
+            "enable_rules": False,
+            "use_multiprocessing": False,
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.get_json() == {
+        "cracked": [{"hash": ext_hash, "password": "extpass"}],
+        "failed": [],
+    }
+
+    # With server opt-in + allow_external_hash_file=True, external hash file succeeds
+    resp = client.post(
+        "/crack",
+        json={
+            "hash_file": str(external_hash_file),
+            "wordlist": "wordlist/local.txt",
+            "allow_external_hash_file": True,
+            "attack_order": ["dictionary"],
+            "enable_rules": False,
+            "use_multiprocessing": False,
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.get_json() == {
+        "cracked": [{"hash": local_hash, "password": "secret"}],
+        "failed": [],
+    }
+
+    # Both external hash file and external wordlist succeed when both flags are set
+    resp = client.post(
+        "/crack",
+        json={
+            "hash_file": str(external_combo_hash_file),
+            "wordlist": str(external_wordlist),
+            "allow_external_hash_file": True,
+            "allow_external_wordlist": True,
+            "attack_order": ["dictionary"],
+            "enable_rules": False,
+            "use_multiprocessing": False,
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.get_json() == {
+        "cracked": [{"hash": ext_hash, "password": "extpass"}],
+        "failed": [],
+    }
+
+    # Non-local clients remain blocked even when server opts into external paths
+    resp = client.post(
+        "/crack",
+        json={
+            "hash": ext_hash,
+            "wordlist": str(external_wordlist),
+            "allow_external_wordlist": True,
+        },
+        environ_base={"REMOTE_ADDR": "10.0.0.1"},
+    )
+    assert resp.status_code == 403
+    assert resp.get_json() == {"error": "Local requests only"}
 
 
 def test_watch_folder_skips_dirs_sorts_validates_and_avoids_collisions(tmp_path, monkeypatch):
